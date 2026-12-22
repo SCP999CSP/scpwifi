@@ -1,0 +1,1050 @@
+#!/usr/bin/env bash
+# Wi-Fi menu: connect to a network, or show host network information.
+# Usage: scpwifi
+# Up/Down moves the highlight. Enter confirms.
+
+set -u
+
+sudo_prompted=0
+
+# Ask on the terminal. Callers may discard this function's stderr.
+run_sudo() {
+  if [[ "$(id -u)" -ne 0 ]] && ! sudo -n true 2>/dev/null; then
+    if [[ "$sudo_prompted" -eq 0 ]]; then
+      echo "Administrator rights are required. Enter this computer's login password." >/dev/tty
+      sudo_prompted=1
+    fi
+    sudo -v </dev/tty >/dev/tty 2>/dev/tty || return $?
+  fi
+  sudo "$@"
+}
+
+if ! command -v nmcli >/dev/null 2>&1; then
+  echo "nmcli was not found. Install NetworkManager first."
+  exit 1
+fi
+
+# Up/Down moves the highlight. Enter confirms.
+# Prints the selected index (0-based) on stdout. The menu itself is drawn on /dev/tty.
+arrow_menu() {
+  local -a options=("$@")
+  local selected=0
+  local count=${#options[@]}
+  local key="" rest="" i
+
+  if [[ ! -r /dev/tty || ! -w /dev/tty ]]; then
+    echo "This menu needs an interactive terminal." >&2
+    return 1
+  fi
+  (( count > 0 )) || return 1
+
+  printf '\033[?25l' >/dev/tty
+  trap 'printf "\033[?25h" >/dev/tty' EXIT INT TERM
+
+  while true; do
+    for (( i = 0; i < count; i++ )); do
+      if (( i == selected )); then
+        printf '\033[2K\033[7m > %s\033[0m\n' "${options[$i]}" >/dev/tty
+      else
+        printf '\033[2K   %s\n' "${options[$i]}" >/dev/tty
+      fi
+    done
+
+    IFS= read -rsn1 key </dev/tty || key=""
+    if [[ $key == $'\x1b' ]]; then
+      IFS= read -rsn2 -t 0.1 rest </dev/tty || rest=""
+      case $rest in
+        '[A'|'OA') selected=$(( (selected + count - 1) % count )) ;;
+        '[B'|'OB') selected=$(( (selected + 1) % count )) ;;
+      esac
+    elif [[ -z $key || $key == $'\r' ]]; then
+      printf '\033[?25h' >/dev/tty
+      trap - EXIT INT TERM
+      echo "$selected"
+      return 0
+    fi
+
+    printf '\033[%dA' "$count" >/dev/tty
+  done
+}
+
+pause_menu() {
+  read -r -p "Press Enter to return to the menu. " _ </dev/tty
+}
+
+page_break() {
+  echo
+  echo "****************************************************************"
+  echo
+}
+
+run_nm() {
+  if [[ "${WIFI_USE_SUDO:-0}" == "1" ]]; then
+    run_sudo nmcli "$@"
+  else
+    nmcli "$@"
+  fi
+}
+
+ensure_nm_access() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    WIFI_USE_SUDO=0
+    return 0
+  fi
+  if nmcli -t -f PERMISSION,VALUE general permissions 2>/dev/null \
+      | grep -q '^org.freedesktop.NetworkManager.settings.modify.system:yes$'; then
+    WIFI_USE_SUDO=0
+    return 0
+  fi
+  run_sudo -v >/dev/null || return 1
+  WIFI_USE_SUDO=1
+}
+
+# After a client attempt made from the hotspot fails, stop that attempt and
+# start the hotspot again. NetworkManager will not do this by itself.
+restore_hotspot() {
+  local hotspot=$1 failed=${2:-}
+  [[ -n "$hotspot" ]] || return 1
+  echo
+  echo "Wi-Fi connection failed. Returning to the hotspot..."
+  if [[ -n "$failed" && "$failed" != "$hotspot" ]]; then
+    run_nm connection down "$failed" >/dev/null 2>&1 || true
+  fi
+  if run_nm connection up "$hotspot"; then
+    echo "Hotspot \"${hotspot}\" is active again."
+    return 0
+  fi
+  echo "Could not restore the hotspot."
+  return 1
+}
+
+wifi_connect() {
+  local ssid="" password="" confirm hotspot=""
+
+  echo
+  echo "Note: switching Wi-Fi will disconnect this SSH session. Reconnect after the Pi joins the new network."
+  echo
+  ensure_nm_access || {
+    echo "Could not get administrator rights."
+    pause_menu
+    return 1
+  }
+
+  echo "Turning Wi-Fi on and scanning for networks. Please wait..."
+  run_nm radio wifi on >/dev/null
+
+  echo
+  echo "Nearby Wi-Fi networks (* in IN-USE means this Pi is already connected):"
+  echo
+  if ! LC_ALL=C run_nm -f IN-USE,SSID,SIGNAL,BARS,SECURITY device wifi list --rescan yes; then
+    echo "Scan failed. Check that the wireless adapter is available, then try again."
+    pause_menu
+    return 1
+  fi
+  echo
+
+  read -r -p "Wi-Fi name: " ssid </dev/tty
+  ssid="${ssid#"${ssid%%[![:space:]]*}"}"
+  ssid="${ssid%"${ssid##*[![:space:]]}"}"
+  if [[ -z "$ssid" ]]; then
+    echo "No Wi-Fi name entered."
+    pause_menu
+    return 1
+  fi
+
+  read -r -s -p "Password (press Enter for an open network): " password </dev/tty
+  echo
+  echo
+  echo "Warning: connecting to \"${ssid}\" will disconnect this SSH session."
+  echo "This window may close before you see the result. SSH in again after the switch."
+  read -r -p "Continue? [y/N] " confirm </dev/tty
+  case "${confirm}" in
+    y|Y|yes|YES) ;;
+    *)
+      echo "Cancelled."
+      return 0
+      ;;
+  esac
+  echo
+  echo "Connecting to \"${ssid}\"..."
+
+  if [[ "$(network_mode)" == "AP" ]]; then
+    hotspot=$(find_connection_by_mode ap 1 || true)
+    [[ -n "$hotspot" ]] || hotspot=$(find_connection_by_mode ap 0 || true)
+  fi
+
+  if [[ -n "$password" ]]; then
+    run_nm device wifi connect "$ssid" password "$password"
+  else
+    run_nm device wifi connect "$ssid"
+  fi
+
+  if [[ $? -eq 0 ]]; then
+    echo
+    echo "Connected. Active connections:"
+    run_nm -f NAME,TYPE,DEVICE connection show --active
+  else
+    echo
+    echo "Connection failed. Check the Wi-Fi name and password, then try again."
+    [[ -n "$hotspot" ]] && restore_hotspot "$hotspot" "$ssid"
+    pause_menu
+    return 1
+  fi
+  pause_menu
+}
+
+# Reads nmcli -t SSID:SIGNAL lines. Prints "signal<TAB>ssid", strongest signal per SSID.
+strongest_visible_ssids() {
+  local line ssid signal s
+  local -A signal_of=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == *:* ]] || continue
+    signal=${line##*:}
+    ssid=${line%:*}
+    ssid=${ssid//\\:/:}
+    ssid=${ssid//\\\\/\\}
+    [[ -n "$ssid" && "$signal" =~ ^[0-9]+$ ]] || continue
+    if [[ -z "${signal_of[$ssid]:-}" || "$signal" -gt "${signal_of[$ssid]}" ]]; then
+      signal_of[$ssid]=$signal
+    fi
+  done
+  for s in "${!signal_of[@]}"; do
+    printf '%s\t%s\n' "${signal_of[$s]}" "$s"
+  done
+}
+
+activate_connection() {
+  local label=$1 name=$2 display=$3 password=${4:-} hotspot=${5:-}
+  local confirm="" from_ap=0
+
+  echo
+  echo "Note: switching mode will disconnect this SSH session. Reconnect after the Pi finishes switching."
+  echo
+  if [[ -n "$password" ]]; then
+    echo "Warning: switching to ${label} mode (\"${display}\", password \"${password}\") will disconnect this SSH session."
+  else
+    echo "Warning: switching to ${label} mode (\"${display}\") will disconnect this SSH session."
+  fi
+  echo "This window may close before you see the result. SSH in again after the switch."
+  read -r -p "Continue? [y/N] " confirm </dev/tty
+  case "${confirm}" in
+    y|Y|yes|YES) ;;
+    *)
+      echo "Cancelled."
+      return 0
+      ;;
+  esac
+
+  ensure_nm_access || {
+    echo "Could not get administrator rights."
+    pause_menu
+    return 1
+  }
+
+  if [[ "$label" == "Station" && -z "$hotspot" && "$(network_mode)" == "AP" ]]; then
+    hotspot=$(find_connection_by_mode ap 1 || true)
+    [[ -n "$hotspot" ]] || hotspot=$(find_connection_by_mode ap 0 || true)
+  fi
+  [[ -n "$hotspot" ]] && from_ap=1
+
+  echo
+  echo "Switching to ${label} mode (\"${display}\")..."
+  if run_nm connection up "$name"; then
+    echo
+    echo "Switched. Active connections:"
+    run_nm -f NAME,TYPE,DEVICE connection show --active
+  else
+    echo
+    echo "Switch failed. Check the saved connection, then try again."
+    if (( from_ap == 1 )) && [[ -n "$hotspot" ]]; then
+      restore_hotspot "$hotspot" "$name"
+    fi
+    pause_menu
+    return 1
+  fi
+  pause_menu
+}
+
+station_menu() {
+  local scan_text="" line signal ssid mode conn ts psk choice entry_hotspot=""
+  local -A visible_signal=() best_name=() best_ts=()
+  local -a labels=() names=() ranked=()
+  local -a candidates=()
+
+  if [[ "$(network_mode)" == "AP" ]]; then
+    entry_hotspot=$(find_connection_by_mode ap 1 || true)
+    [[ -n "$entry_hotspot" ]] || entry_hotspot=$(find_connection_by_mode ap 0 || true)
+  fi
+
+  echo
+  echo "Scanning for saved Wi-Fi networks. Please wait..."
+  ensure_nm_access || {
+    echo "Could not get administrator rights."
+    pause_menu
+    return 1
+  }
+
+  if ! scan_text=$(LC_ALL=C run_nm -t -f SSID,SIGNAL device wifi list --rescan yes); then
+    echo "Scan failed. Saved networks in range cannot be listed."
+    scan_text=""
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    signal=${line%%$'\t'*}
+    ssid=${line#*$'\t'}
+    visible_signal[$ssid]=$signal
+  done < <(printf '%s\n' "$scan_text" | strongest_visible_ssids)
+
+  while IFS= read -r conn; do
+    [[ -n "$conn" ]] || continue
+    mode=$(nmcli -g 802-11-wireless.mode connection show "$conn" 2>/dev/null || true)
+    case "$mode" in
+      infrastructure|"") ;;
+      *) continue ;;
+    esac
+    ssid=$(nmcli -g 802-11-wireless.ssid connection show "$conn" 2>/dev/null || true)
+    [[ -n "$ssid" && -n "${visible_signal[$ssid]:-}" ]] || continue
+    psk=$(connection_psk "$conn")
+    [[ -n "$psk" && "$psk" != "unavailable" ]] || continue
+    ts=$(nmcli -g connection.timestamp connection show "$conn" 2>/dev/null || true)
+    [[ "$ts" =~ ^[0-9]+$ ]] || ts=0
+    if [[ -z "${best_ts[$ssid]:-}" || "$ts" -gt "${best_ts[$ssid]}" ]]; then
+      best_ts[$ssid]=$ts
+      best_name[$ssid]=$conn
+    fi
+  done < <(each_wifi_connection)
+
+  if (( ${#best_name[@]} > 0 )); then
+    for ssid in "${!best_name[@]}"; do
+      candidates+=("$(printf '%s\t%s\t%s' "${visible_signal[$ssid]}" "$ssid" "${best_name[$ssid]}")")
+    done
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      ranked+=("$line")
+    done < <(printf '%s\n' "${candidates[@]}" | sort -t $'\t' -k1,1nr)
+    for line in "${ranked[@]}"; do
+      ssid=${line#*$'\t'}
+      ssid=${ssid%%$'\t'*}
+      conn=${line##*$'\t'}
+      labels+=("$ssid")
+      names+=("$conn")
+    done
+  fi
+  labels+=("Connect other WiFi")
+
+  echo
+  printf 'Saved Wi-Fi networks in range:\n\n' >/dev/tty
+  choice=$(arrow_menu "${labels[@]}") || return 1
+  if [[ "${labels[$choice]}" == "Connect other WiFi" ]]; then
+    page_break
+    wifi_connect
+    return
+  fi
+  page_break
+  activate_connection "Station" "${names[$choice]}" "${labels[$choice]}" "" "$entry_hotspot"
+}
+
+switch_mode() {
+  local target=$1
+  local name="" password=""
+
+  if [[ "$target" != "AP" ]]; then
+    station_menu
+    return
+  fi
+
+  name=$(find_connection_by_mode ap 1 || true)
+  [[ -n "$name" ]] || name=$(find_connection_by_mode ap 0 || true)
+  if [[ -z "$name" ]]; then
+    echo "No saved hotspot. Switch cancelled."
+    pause_menu
+    return 1
+  fi
+
+  password=$(connection_psk "$name")
+  activate_connection "Access Point" "$name" "$name" "$password"
+}
+
+prefix_to_mask() {
+  local prefix=$1 octet mask=""
+  local i
+  for i in 0 1 2 3; do
+    if (( prefix >= 8 )); then
+      octet=255
+      prefix=$((prefix - 8))
+    elif (( prefix > 0 )); then
+      octet=$(( 256 - (1 << (8 - prefix)) ))
+      prefix=0
+    else
+      octet=0
+    fi
+    mask+="${mask:+.}${octet}"
+  done
+  printf '%s\n' "$mask"
+}
+
+network_address() {
+  local ip=$1 mask=$2
+  local IFS=.
+  local -a o m
+  read -r -a o <<< "$ip"
+  read -r -a m <<< "$mask"
+  printf '%d.%d.%d.%d\n' \
+    "$(( o[0] & m[0] ))" \
+    "$(( o[1] & m[1] ))" \
+    "$(( o[2] & m[2] ))" \
+    "$(( o[3] & m[3] ))"
+}
+
+broadcast_address() {
+  local ip=$1 mask=$2
+  local IFS=.
+  local -a o m
+  read -r -a o <<< "$ip"
+  read -r -a m <<< "$mask"
+  printf '%d.%d.%d.%d\n' \
+    "$(( o[0] | (255 - m[0]) ))" \
+    "$(( o[1] | (255 - m[1]) ))" \
+    "$(( o[2] | (255 - m[2]) ))" \
+    "$(( o[3] | (255 - m[3]) ))"
+}
+
+info_row() {
+  printf '  %-22s %s\n' "$1" "$2"
+}
+
+dhcp_range() {
+  local file line ranges=()
+  local -a files=()
+  shopt -s nullglob
+  files=(/etc/dnsmasq.conf /etc/dnsmasq.d/* /etc/NetworkManager/dnsmasq.d/*)
+  shopt -u nullglob
+  for file in "${files[@]}"; do
+    [[ -f "$file" && -r "$file" ]] || continue
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      [[ "$line" =~ ^[[:space:]]*dhcp-range= ]] || continue
+      ranges+=("${line#*=}")
+    done < "$file"
+  done
+  if (( ${#ranges[@]} > 0 )); then
+    local IFS=', '
+    printf '%s\n' "${ranges[*]}"
+  else
+    printf '%s\n' "unavailable (the pool is on the router)"
+  fi
+}
+
+dns_servers() {
+  local servers=""
+  local file=/etc/resolv.conf
+  [[ -r "$file" ]] || {
+    printf '%s\n' "none"
+    return
+  }
+  servers=$(awk '/^nameserver[[:space:]]/{ printf "%s%s", sep, $2; sep=", " }' "$file")
+  if [[ -n "$servers" ]]; then
+    printf '%s\n' "$servers"
+  else
+    printf '%s\n' "none"
+  fi
+}
+
+# AP: this Pi is the hotspot. STA: this Pi is a client of another network.
+network_mode() {
+  local iface line type mode conn
+  local -a ifaces=()
+
+  [[ -d /sys/class/net/wlan0 ]] && ifaces+=(wlan0)
+  while IFS= read -r line; do
+    [[ "$line" =~ ^([^:]+):wifi: ]] || continue
+    iface=${BASH_REMATCH[1]}
+    [[ "$iface" == "wlan0" ]] && continue
+    ifaces+=("$iface")
+  done < <(nmcli -t -f DEVICE,TYPE device 2>/dev/null || true)
+
+  for iface in "${ifaces[@]}"; do
+    type=$(iw dev "$iface" info 2>/dev/null | awk '/^\ttype[[:space:]]/{print $2; exit}')
+    case "$type" in
+      AP|ap) printf '%s\n' "AP"; return 0 ;;
+      managed|station) printf '%s\n' "STA"; return 0 ;;
+    esac
+    conn=$(nmcli -t -f DEVICE,CONNECTION device 2>/dev/null | awk -F: -v d="$iface" '$1==d && $2!="" {print $2; exit}')
+    [[ -n "$conn" ]] || continue
+    mode=$(nmcli -g 802-11-wireless.mode connection show "$conn" 2>/dev/null || true)
+    case "$mode" in
+      ap) printf '%s\n' "AP"; return 0 ;;
+      infrastructure) printf '%s\n' "STA"; return 0 ;;
+    esac
+  done
+  printf '%s\n' "unknown"
+}
+
+mdns_hostname() {
+  local file=/etc/avahi/avahi-daemon.conf
+  local host="" domain="local" line
+  if [[ -r "$file" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      case "$line" in
+        host-name=*) host=${line#host-name=} ;;
+        domain-name=*) domain=${line#domain-name=} ;;
+      esac
+    done < "$file"
+  fi
+  [[ -n "$host" ]] || host=$(hostname)
+  host=${host%%[[:space:]]*}
+  domain=${domain%%[[:space:]]*}
+  printf '%s.%s\n' "$host" "$domain"
+}
+
+# Docker bridges, Tailscale, and similar interfaces are not the host uplink.
+is_virtual_iface() {
+  case "$1" in
+    docker0|tailscale*|br-*|veth*|virbr*|tun*|tap*|wg*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+host_information() {
+  local line iface ipaddr prefix mask network broadcast gateway dev
+  local -a iface_names=() addrs=() prefixes=() broadcasts=()
+  local -a show_ifaces=() show_addrs=() show_prefixes=() show_broadcasts=()
+  local -A gateway_of=()
+  local i shown=0
+
+  local mode="" ssid="none" password="none" wifi_name="" mgmt=""
+
+  echo
+  echo "Host Information"
+  echo
+
+  mode=$(network_mode)
+  info_row "Network Mode" "$mode"
+  if [[ "$mode" == "AP" ]]; then
+    wifi_name=$(find_connection_by_mode ap 1 || true)
+    [[ -n "$wifi_name" ]] || wifi_name=$(find_connection_by_mode ap 0 || true)
+  elif [[ "$mode" == "STA" ]]; then
+    dev=$(wifi_device || true)
+    if [[ -n "$dev" ]] && iw dev "$dev" link 2>/dev/null | grep -q '^Connected'; then
+      wifi_name=$(nmcli -t -f DEVICE,CONNECTION device 2>/dev/null | awk -F: -v d="$dev" '$1==d && $2!="" {print $2; exit}')
+    fi
+  fi
+  if [[ -n "$wifi_name" ]]; then
+    ssid=$(nmcli -g 802-11-wireless.ssid connection show "$wifi_name" 2>/dev/null || true)
+    [[ -n "$ssid" ]] || ssid="none"
+    mgmt=$(nmcli -g 802-11-wireless-security.key-mgmt connection show "$wifi_name" 2>/dev/null || true)
+    case "$mgmt" in
+      ""|none|--) password="none" ;;
+      *) password=$(connection_psk "$wifi_name") ;;
+    esac
+  fi
+  info_row "SSID" "$ssid"
+  info_row "Password" "$password"
+  echo
+
+  while IFS= read -r line; do
+    [[ "$line" =~ via[[:space:]]([0-9.]+) ]] || continue
+    gateway=${BASH_REMATCH[1]}
+    [[ "$line" =~ dev[[:space:]]([^[:space:]]+) ]] || continue
+    gateway_of[${BASH_REMATCH[1]}]=$gateway
+  done < <(ip -4 route show default 2>/dev/null || true)
+
+  while IFS= read -r line; do
+    [[ "$line" =~ ^[0-9]+:[[:space:]]([^[:space:]]+) ]] || continue
+    iface=${BASH_REMATCH[1]}
+    [[ "$iface" == "lo" ]] && continue
+    [[ "$line" =~ inet[[:space:]]([0-9.]+)/([0-9]+) ]] || continue
+    iface_names+=("$iface")
+    addrs+=("${BASH_REMATCH[1]}")
+    prefixes+=("${BASH_REMATCH[2]}")
+    if [[ "$line" =~ brd[[:space:]]([0-9.]+) ]]; then
+      broadcasts+=("${BASH_REMATCH[1]}")
+    else
+      broadcasts+=("")
+    fi
+  done < <(ip -4 -o addr show 2>/dev/null || true)
+
+  for (( i = 0; i < ${#iface_names[@]}; i++ )); do
+    [[ -n "${gateway_of[${iface_names[$i]}]:-}" ]] || continue
+    show_ifaces+=("${iface_names[$i]}")
+    show_addrs+=("${addrs[$i]}")
+    show_prefixes+=("${prefixes[$i]}")
+    show_broadcasts+=("${broadcasts[$i]}")
+  done
+  if (( ${#show_ifaces[@]} == 0 )); then
+    for (( i = 0; i < ${#iface_names[@]}; i++ )); do
+      is_virtual_iface "${iface_names[$i]}" && continue
+      show_ifaces+=("${iface_names[$i]}")
+      show_addrs+=("${addrs[$i]}")
+      show_prefixes+=("${prefixes[$i]}")
+      show_broadcasts+=("${broadcasts[$i]}")
+    done
+  fi
+
+  if (( ${#show_ifaces[@]} == 0 )); then
+    echo "  No IPv4 address is assigned."
+    echo
+  else
+    for (( i = 0; i < ${#show_ifaces[@]}; i++ )); do
+      iface=${show_ifaces[$i]}
+      ipaddr=${show_addrs[$i]}
+      prefix=${show_prefixes[$i]}
+      mask=$(prefix_to_mask "$prefix")
+      network=$(network_address "$ipaddr" "$mask")
+      if [[ -n "${show_broadcasts[$i]}" ]]; then
+        broadcast=${show_broadcasts[$i]}
+      else
+        broadcast=$(broadcast_address "$ipaddr" "$mask")
+      fi
+      gateway=${gateway_of[$iface]:-none}
+      (( shown > 0 )) && echo
+      info_row "Interface" "$iface"
+      info_row "IP Address" "$ipaddr"
+      info_row "Gateway" "$gateway"
+      info_row "Subnet Mask" "$mask"
+      info_row "Network Address" "$network"
+      info_row "Broadcast Address" "$broadcast"
+      shown=1
+    done
+    echo
+  fi
+
+  info_row "DHCP Range" "$(dhcp_range)"
+  info_row "DNS Server" "$(dns_servers)"
+  info_row "mDNS Hostname" "$(mdns_hostname)"
+  info_row "Loopback" "127.0.0.1"
+  echo
+}
+
+wifi_device() {
+  local line
+  if [[ -d /sys/class/net/wlan0 ]]; then
+    printf '%s\n' "wlan0"
+    return 0
+  fi
+  while IFS= read -r line; do
+    [[ "$line" =~ ^([^:]+):wifi: ]] || continue
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  done < <(nmcli -t -f DEVICE,TYPE device 2>/dev/null || true)
+  return 1
+}
+
+ip4_to_u32() {
+  local IFS=.
+  local -a o
+  read -r -a o <<< "$1"
+  printf '%u\n' $(( (o[0] << 24) | (o[1] << 16) | (o[2] << 8) | o[3] ))
+}
+
+u32_to_ip4() {
+  local n=$(( $1 & 0xFFFFFFFF ))
+  printf '%d.%d.%d.%d\n' \
+    $(( (n >> 24) & 255 )) \
+    $(( (n >> 16) & 255 )) \
+    $(( (n >> 8) & 255 )) \
+    $(( n & 255 ))
+}
+
+# Same range NetworkManager 1.42 uses for an ipv4.method=shared hotspot.
+nm_shared_dhcp_range() {
+  local cidr=$1
+  local ip=${cidr%%/*}
+  local prefix=${cidr##*/}
+  local host netmask first last mid reserved alt
+  [[ "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ && "$prefix" =~ ^[0-9]+$ ]] || {
+    printf '%s\n' "unavailable"
+    return
+  }
+  if (( prefix > 30 )); then
+    printf '%s\n' "unavailable"
+    return
+  fi
+  (( prefix < 24 )) && prefix=24
+  netmask=$(( (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF ))
+  host=$(ip4_to_u32 "$ip")
+  if (( host == (host & netmask) )); then
+    host=$(( (host + 1) & 0xFFFFFFFF ))
+  elif (( host == (host | (~netmask & 0xFFFFFFFF)) )); then
+    host=$(( (host - 1) & 0xFFFFFFFF ))
+  fi
+  first=$(( (host & netmask) + 1 ))
+  last=$(( (host | (~netmask & 0xFFFFFFFF)) - 1 ))
+  mid=$(( (host & netmask) | (((first + last) / 2) & (~netmask & 0xFFFFFFFF)) ))
+  if (( host > mid )); then
+    reserved=$(( (host - first) / 10 ))
+    (( reserved > 8 )) && reserved=8
+    last=$(( host - 1 - reserved ))
+    alt=$(( last > 256 ? last - 256 : 0 ))
+    (( alt > first )) && first=$alt
+  else
+    reserved=$(( (last - host) / 10 ))
+    (( reserved > 8 )) && reserved=8
+    first=$(( host + 1 + reserved ))
+    alt=$(( first + 256 ))
+    (( alt < last )) && last=$alt
+  fi
+  printf '%s-%s\n' "$(u32_to_ip4 "$first")" "$(u32_to_ip4 "$last")"
+}
+
+each_wifi_connection() {
+  local line name
+  while IFS= read -r line; do
+    case "$line" in
+      *:802-11-wireless|*:802-11-wireless:*) ;;
+      *) continue ;;
+    esac
+    name=${line%%:802-11-wireless*}
+    name=${name//\\:/:}
+    printf '%s\n' "$name"
+  done < <(nmcli -t -f NAME,TYPE connection show ${1:-} 2>/dev/null || true)
+}
+
+find_connection_by_mode() {
+  local want=$1 only_active=${2:-0}
+  local name mode
+  local -a args=()
+  [[ "$only_active" == "1" ]] && args=(--active)
+  while IFS= read -r name; do
+    mode=$(nmcli -g 802-11-wireless.mode connection show "$name" 2>/dev/null || true)
+    if [[ "$mode" == "$want" ]]; then
+      printf '%s\n' "$name"
+      return 0
+    fi
+  done < <(each_wifi_connection "${args[@]}")
+  return 1
+}
+
+connection_psk() {
+  local name=$1 psk=""
+  psk=$(nmcli --show-secrets -g 802-11-wireless-security.psk connection show "$name" 2>/dev/null || true)
+  if [[ -z "$psk" ]]; then
+    psk=$(run_sudo nmcli --show-secrets -g 802-11-wireless-security.psk connection show "$name" 2>/dev/null || true)
+  fi
+  if [[ -n "$psk" ]]; then
+    printf '%s\n' "$psk"
+  else
+    printf '%s\n' "unavailable"
+  fi
+}
+
+security_label() {
+  local mgmt=$1 proto=${2:-}
+  case "$mgmt" in
+    wpa-psk)
+      case "$proto" in
+        *wpa*rsn*|*rsn*wpa*) printf '%s\n' "WPA/WPA2" ;;
+        wpa) printf '%s\n' "WPA" ;;
+        sae) printf '%s\n' "WPA3" ;;
+        ""|rsn|--|none) printf '%s\n' "WPA2" ;;
+        *) printf '%s\n' "$proto" ;;
+      esac
+      ;;
+    sae) printf '%s\n' "WPA3" ;;
+    wpa-eap) printf '%s\n' "WPA-Enterprise" ;;
+    ""|none|--) printf '%s\n' "Open" ;;
+    *) printf '%s\n' "$mgmt" ;;
+  esac
+}
+
+band_label() {
+  local band=$1 channel=${2:-}
+  case "$band" in
+    a) printf '%s\n' "5 GHz"; return ;;
+    bg|b|g) printf '%s\n' "2.4 GHz"; return ;;
+  esac
+  if [[ "$channel" =~ ^[0-9]+$ ]] && (( channel > 0 )); then
+    if (( channel >= 36 )); then
+      printf '%s\n' "5 GHz"
+    else
+      printf '%s\n' "2.4 GHz"
+    fi
+    return
+  fi
+  printf '%s\n' "unknown"
+}
+
+band_from_mhz() {
+  local mhz=${1%%.*}
+  if [[ ! "$mhz" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "unknown"
+  elif (( mhz >= 5925 )); then
+    printf '%s\n' "6 GHz"
+  elif (( mhz >= 3000 )); then
+    printf '%s\n' "5 GHz"
+  else
+    printf '%s\n' "2.4 GHz"
+  fi
+}
+
+on_off_label() {
+  if [[ "$1" == "1" ]]; then
+    printf '%s\n' "Enabled"
+  else
+    printf '%s\n' "Disabled"
+  fi
+}
+
+hotspot_nat() {
+  local subnet=$1 rules=""
+  [[ -n "$subnet" ]] || {
+    printf '%s\n' "Disabled"
+    return
+  }
+  rules=$(run_sudo iptables -t nat -S 2>/dev/null || true)
+  rules+=$'\n'"$(run_sudo nft list table ip nat 2>/dev/null || true)"
+  if [[ -z "$rules" ]]; then
+    printf '%s\n' "unknown"
+    return
+  fi
+  if printf '%s\n' "$rules" | grep -Ei 'masquerade|snat' | grep -q -F "$subnet"; then
+    printf '%s\n' "Enabled"
+  else
+    printf '%s\n' "Disabled"
+  fi
+}
+
+ap_mode_info() {
+  local dev name active="Inactive" ssid password cidr ip prefix mask
+  local gateway method band channel security clients range forwarding nat
+  local iw_type network=""
+
+  dev=$(wifi_device || true)
+  name=$(find_connection_by_mode ap 1 || true)
+  [[ -n "$name" ]] || name=$(find_connection_by_mode ap 0 || true)
+  if [[ -n "$dev" ]]; then
+    iw_type=$(iw dev "$dev" info 2>/dev/null | awk '/^\ttype[[:space:]]/{print $2; exit}')
+    [[ "$iw_type" == "AP" || "$iw_type" == "ap" ]] && active="Active"
+  fi
+
+  echo
+  echo "Access Point Mode Information"
+  echo
+  info_row "Status" "$active"
+  if [[ "$active" != "Active" ]]; then
+    echo "  The Wi-Fi radio is not in AP mode. SSID, password, address, and DHCP values come from the saved hotspot."
+    echo
+  fi
+
+  if [[ -z "$name" ]]; then
+    info_row "SSID" "none"
+    info_row "Password" "none"
+    info_row "AP IP Address" "none"
+    info_row "Client Gateway" "none"
+    info_row "Subnet" "none"
+    info_row "DHCP Server" "Disabled"
+    info_row "DHCP Range" "none"
+    info_row "Connected Clients" "none"
+    info_row "Frequency Band" "unknown"
+    info_row "Channel" "unknown"
+    info_row "Security" "unknown"
+  else
+    ssid=$(nmcli -g 802-11-wireless.ssid connection show "$name" 2>/dev/null || true)
+    cidr=$(nmcli -g ipv4.addresses connection show "$name" 2>/dev/null | awk -F, 'NR==1 {print $1}')
+    ip=${cidr%%/*}
+    prefix=${cidr##*/}
+    method=$(nmcli -g ipv4.method connection show "$name" 2>/dev/null || true)
+    gateway=$(nmcli -g ipv4.gateway connection show "$name" 2>/dev/null || true)
+    band=$(nmcli -g 802-11-wireless.band connection show "$name" 2>/dev/null || true)
+    channel=$(nmcli -g 802-11-wireless.channel connection show "$name" 2>/dev/null || true)
+    security=$(security_label \
+      "$(nmcli -g 802-11-wireless-security.key-mgmt connection show "$name" 2>/dev/null || true)" \
+      "$(nmcli -g 802-11-wireless-security.proto connection show "$name" 2>/dev/null || true)")
+    password=$(connection_psk "$name")
+    [[ -n "$gateway" && "$gateway" != "--" ]] || gateway=$ip
+    if [[ "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ && "$prefix" =~ ^[0-9]+$ ]]; then
+      mask=$(prefix_to_mask "$prefix")
+      network=$(network_address "$ip" "$mask")
+      network="${network}/${prefix}"
+    else
+      network="none"
+      ip="none"
+      gateway="none"
+    fi
+    if [[ "$method" == "shared" && "$cidr" == */* ]]; then
+      method="Enabled"
+      range=$(nm_shared_dhcp_range "$cidr")
+    else
+      method="Disabled"
+      range="none"
+    fi
+    if [[ "$active" == "Active" && -n "$dev" ]]; then
+      clients=$(iw dev "$dev" station dump 2>/dev/null | grep -c '^Station ' || true)
+      local live_channel live_freq
+      live_channel=$(iw dev "$dev" info 2>/dev/null | awk '/^\tchannel[[:space:]]/{print $2; exit}')
+      live_freq=$(iw dev "$dev" info 2>/dev/null | awk '/^\tchannel[[:space:]]/{if (match($0, /[0-9]+ MHz/)) print substr($0, RSTART, RLENGTH-4); exit}')
+      [[ -n "$live_channel" ]] && channel=$live_channel
+      if [[ -n "$live_freq" ]]; then
+        band=$(band_from_mhz "$live_freq")
+      else
+        band=$(band_label "$band" "$channel")
+      fi
+    else
+      clients="none"
+      band=$(band_label "$band" "$channel")
+    fi
+    [[ -n "$channel" && "$channel" != "0" && "$channel" != "--" ]] || channel="unknown"
+    info_row "SSID" "${ssid:-none}"
+    info_row "Password" "$password"
+    info_row "AP IP Address" "$ip"
+    info_row "Client Gateway" "${gateway:-none}"
+    info_row "Subnet" "$network"
+    info_row "DHCP Server" "$method"
+    info_row "DHCP Range" "$range"
+    info_row "Connected Clients" "$clients"
+    info_row "Frequency Band" "$band"
+    info_row "Channel" "$channel"
+    info_row "Security" "$security"
+  fi
+
+  forwarding=$(on_off_label "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)")
+  if [[ "$network" == */* ]]; then
+    nat=$(hotspot_nat "${network}")
+  else
+    nat="Disabled"
+  fi
+  info_row "IP Forwarding" "$forwarding"
+  info_row "NAT" "$nat"
+  echo
+  echo "  IP Forwarding and NAT let devices on the hotspot reach other networks or the internet."
+  echo "  They are not required to run the hotspot."
+  echo
+  pause_menu
+}
+
+sta_mode_info() {
+  local dev link_text connected=0 ssid ip prefix mask gateway dns method
+  local status="Disconnected" internet="Unavailable" signal band channel bssid speed
+  local conn freq
+
+  dev=$(wifi_device || true)
+  echo
+  echo "Station Mode Information"
+  echo
+
+  if [[ -n "$dev" ]]; then
+    link_text=$(iw dev "$dev" link 2>/dev/null || true)
+    [[ "$link_text" == Connected* ]] && connected=1
+  fi
+
+  if (( connected == 0 )); then
+    echo "  The Wi-Fi radio is not in STA mode."
+    echo
+    info_row "Connected SSID" "none"
+    info_row "Local IP Address" "none"
+    info_row "Default Gateway" "none"
+    info_row "Subnet Mask" "none"
+    info_row "DNS Server" "none"
+    info_row "DHCP / Static IP" "none"
+    info_row "Connection Status" "Disconnected"
+    info_row "Internet Access" "Unavailable"
+    info_row "Signal Strength" "none"
+    info_row "Frequency Band" "unknown"
+    info_row "Channel" "unknown"
+    info_row "BSSID" "none"
+    info_row "Link Speed" "unknown"
+    echo
+    pause_menu
+    return 0
+  fi
+
+  ssid=$(printf '%s\n' "$link_text" | awk -F': ' '/^\tSSID:/{print $2; exit}')
+  bssid=$(printf '%s\n' "$link_text" | awk '/^Connected to/{print $3; exit}')
+  signal=$(printf '%s\n' "$link_text" | awk '/signal:/{print $2, $3; exit}')
+  freq=$(printf '%s\n' "$link_text" | awk '/freq:/{print $2; exit}')
+  speed=$(printf '%s\n' "$link_text" | awk '/tx bitrate:/{print $3; exit}')
+  speed=${speed%%.*}
+  [[ -n "$speed" ]] && speed="${speed} Mbps" || speed="unknown"
+  band=$(band_from_mhz "$freq")
+  channel=$(iw dev "$dev" info 2>/dev/null | awk '/^\tchannel[[:space:]]/{print $2; exit}')
+  [[ -n "$channel" ]] || channel="unknown"
+
+  ip=$(ip -4 -o addr show dev "$dev" 2>/dev/null | awk '{print $4; exit}')
+  prefix=${ip##*/}
+  ip=${ip%%/*}
+  if [[ "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ && "$prefix" =~ ^[0-9]+$ ]]; then
+    mask=$(prefix_to_mask "$prefix")
+  else
+    ip="none"
+    mask="none"
+  fi
+  gateway=$(ip -4 route show default dev "$dev" 2>/dev/null | awk '/^default/{print $3; exit}')
+  [[ -n "$gateway" ]] || gateway="none"
+
+  conn=$(nmcli -t -f DEVICE,CONNECTION device 2>/dev/null | awk -F: -v d="$dev" '$1==d {print $2; exit}')
+  if [[ -n "$conn" ]]; then
+    method=$(nmcli -g ipv4.method connection show "$conn" 2>/dev/null || true)
+    dns=$(nmcli -g IP4.DNS connection show "$conn" 2>/dev/null || true)
+  else
+    method=""
+    dns=""
+  fi
+  case "$method" in
+    auto|dhcp) method="DHCP" ;;
+    manual) method="Static IP" ;;
+    shared) method="Shared" ;;
+    *) method="none" ;;
+  esac
+  dns=$(printf '%s\n' "$dns" | awk 'NF{gsub(/\|/, " "); for (i=1;i<=NF;i++){printf "%s%s", sep, $i; sep=", "}}')
+  [[ -n "$dns" ]] || dns=$(dns_servers)
+
+  case "$(nmcli networking connectivity 2>/dev/null || true)" in
+    full) internet="Available" ;;
+    limited|portal) internet="Limited" ;;
+    none) internet="Unavailable" ;;
+    *) internet="Unknown" ;;
+  esac
+  status="Connected"
+
+  info_row "Connected SSID" "${ssid:-none}"
+  info_row "Local IP Address" "$ip"
+  info_row "Default Gateway" "$gateway"
+  info_row "Subnet Mask" "$mask"
+  info_row "DNS Server" "$dns"
+  info_row "DHCP / Static IP" "$method"
+  info_row "Connection Status" "$status"
+  info_row "Internet Access" "$internet"
+  info_row "Signal Strength" "${signal:-none}"
+  info_row "Frequency Band" "$band"
+  info_row "Channel" "$channel"
+  info_row "BSSID" "${bssid:-none}"
+  info_row "Link Speed" "$speed"
+  echo
+  pause_menu
+}
+
+main() {
+  local choice="" mode="" again=0
+  local -a items=()
+  while true; do
+    if (( again == 1 )); then
+      page_break
+    fi
+    again=1
+    host_information
+    mode=$(network_mode)
+    items=("Wi-Fi Connect")
+    case "$mode" in
+      STA) items+=("Switch to Access Point Mode") ;;
+      AP) items+=("Switch to Station Mode") ;;
+    esac
+    items+=(
+      "Access Point Mode Information"
+      "Station Mode Information"
+      "Quit"
+    )
+    printf '\nWi-Fi\n\n' >/dev/tty
+    choice=$(arrow_menu "${items[@]}") || exit 1
+    case "${items[$choice]}" in
+      "Wi-Fi Connect") page_break; wifi_connect ;;
+      "Switch to Access Point Mode") page_break; switch_mode AP ;;
+      "Switch to Station Mode") page_break; switch_mode STA ;;
+      "Access Point Mode Information") page_break; ap_mode_info ;;
+      "Station Mode Information") page_break; sta_mode_info ;;
+      *) exit 0 ;;
+    esac
+  done
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

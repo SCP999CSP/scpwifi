@@ -1,0 +1,27 @@
+name: Publish
+
+# Replace YOUR_ORG and YOUR_REPO with the Cloudsmith organization and repository slugs.
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: cloudsmith
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check script
+        run: bash -n src/scpwifi
+
+      - name: Build deb
+        run: ./packaging/build-deb.sh "${GITHUB_REF_NAME#v}"
+
+      - name: Push to Cloudsmith
+        env:
+          CLOUDSMITH_API_KEY: ${{ secrets.CLOUDSMITH_API_KEY }}
+        run: |
+          python3 -m pip install cloudsmith-cli
+          cloudsmith push deb YOUR_ORG/YOUR_REPO/any-distro/any-version dist/scpwifi_*.deb
