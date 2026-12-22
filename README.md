@@ -30,6 +30,6 @@ Do not test a Wi-Fi switch over an SSH session that is using Wi-Fi. That session
 
 ## Release
 
-Pushing a `v*` tag builds `scpwifi_<version>_all.deb` and uploads it to Cloudsmith. A push to `main` does not publish. The first release is `v1.0.0`. Each later release needs a new tag, because Cloudsmith rejects a repeated package version.
+A release can start in either of two ways. Pushing a `v*` tag builds `scpwifi_<version>_all.deb` and uploads it to Cloudsmith. The Actions page can also run Publish by hand: choose the branch or commit, enter a version such as `1.0.0`, and choose `upload` or `build-only`. A push to `main` does not publish. The first release is `1.0.0`. Each later release needs a new version, because Cloudsmith rejects a repeated package version.
 
-The package name is `scpwifi`. It installs the command to `/usr/bin/scpwifi`. After the Cloudsmith repository exists, copy the apt setup from that repository's install instructions. Set `YOUR_ORG` and `YOUR_REPO` in `.github/workflows/publish.yml` before pushing the first tag. Add one repository Actions secret, `CLOUDSMITH_API_KEY`.
+The package name is `scpwifi`. It installs the command to `/usr/bin/scpwifi`. After the Cloudsmith repository exists, copy the apt setup from that repository's install instructions. Set `YOUR_ORG` and `YOUR_REPO` in `.github/workflows/publish.yml` before the first upload. Add one repository Actions secret, `CLOUDSMITH_API_KEY`.
